@@ -13,7 +13,7 @@ import re
 import base64
 from bs4 import BeautifulSoup
 from dataclasses import dataclass, asdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import sys
 from pathlib import Path
@@ -30,6 +30,7 @@ import pandas as pd
 import zlib
 import msgpack
 from mcp.server.fastmcp import FastMCP
+from submission_approval import submission_enabled, validate_submission_approval
 from pydantic import BaseModel, Field, EmailStr, model_validator
 
 # Import the new forum client
@@ -4137,9 +4138,21 @@ async def health_check(context: Context):
     return JSONResponse({
         "status": "healthy",
         "service": "brain-platform-mcp",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "redis_connected": brain_client.redis_client is not None
     })
+
+
+@mcp.tool()
+async def get_server_capabilities() -> Dict[str, Any]:
+    """Return the canonical MCP interface version, tool inventory, and safety policy."""
+    contract_path = Path(__file__).parent / "contracts" / "mcp-interface-v1.json"
+    try:
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        contract["submission_enabled"] = submission_enabled()
+        return contract
+    except Exception as e:
+        return {"error": f"Failed to load MCP interface contract: {str(e)}"}
 
 # ============================================================================
 # Response-slimming helpers
@@ -4926,9 +4939,14 @@ async def get_user_alphas(
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
 @mcp.tool()
-async def submit_alpha(alpha_id: str) -> Dict[str, Any]:
+async def submit_alpha(alpha_id: str, user_confirmation: str) -> Dict[str, Any]:
     """
-    Start an ASYNCHRONOUS submission of an alpha, with pre-submission IS metrics check.
+    Start an ASYNCHRONOUS submission only after explicit user authorization.
+
+    The server operator must set BRAIN_ENABLE_SUBMIT_ALPHA=true. The user must
+    also explicitly authorize this exact Alpha in the current conversation and
+    provide the exact phrase ``SUBMIT <alpha_id>``. An Agent must never infer,
+    manufacture, reuse, or broaden that permission from a general research task.
 
     The platform-side submission check takes from a few minutes up to ~1 hour, so this
     tool does NOT wait for the result. It validates the alpha, starts a background
@@ -4941,12 +4959,22 @@ async def submit_alpha(alpha_id: str) -> Dict[str, Any]:
     details are returned.
 
     Args:
-        alpha_id: The ID of the alpha to submit
+        alpha_id: The ID of the alpha to submit.
+        user_confirmation: Exact user-provided phrase ``SUBMIT <alpha_id>``.
     Returns:
         Immediate acknowledgement that the background submission started (or the
         reason it was blocked). The final result must be read via
         get_submission_status(alpha_id).
     """
+    approval = validate_submission_approval(alpha_id, user_confirmation)
+    if not approval["allowed"]:
+        return {
+            "success": False,
+            "blocked": True,
+            "reason": approval["message"],
+            "approval": approval,
+        }
+
     try:
         # Fetch alpha details for IS metrics check
         alpha_details = await brain_client.get_alpha_details(alpha_id)

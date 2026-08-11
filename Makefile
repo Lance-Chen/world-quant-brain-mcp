@@ -1,6 +1,9 @@
 SHELL := /bin/bash
 
-.PHONY: build up up-detach logs down restart ps shell exec
+.PHONY: build config up up-detach logs down purge restart ps shell exec
+
+config:
+	docker compose config --quiet
 
 build:
 	docker compose build
@@ -15,6 +18,10 @@ logs:
 	docker compose logs -f
 
 down:
+	docker compose down
+
+purge:
+	@echo "WARNING: this removes Redis and MCP persistent data volumes."
 	docker compose down --volumes
 
 restart: down up-detach

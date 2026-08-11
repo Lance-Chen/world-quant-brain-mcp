@@ -4,27 +4,26 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        APT_MIRROR: mirrors.tuna.tsinghua.edu.cn
-        PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
-    container_name: mcp
+        APT_MIRROR: ${APT_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
     restart: unless-stopped
     shm_size: '4gb'
+    env_file:
+      - path: .env
+        required: false
     volumes:
-      - ./:/app:rw
-      - mcp_config:/app/config:rw
+      - mcp_data:/data
     ports:
-      - "8876:8000"
+      - "127.0.0.1:${MCP_PUBLIC_PORT:-8876}:8000"
     environment:
-      - PYTHONUNBUFFERED=1
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - MCP_CONFIG_FILE=/app/config/user_config.json
-    dns:
-      - 10.255.255.254
-      - 223.5.5.5
-      - 119.29.29.29
+      PYTHONUNBUFFERED: "1"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      MCP_CONFIG_FILE: /data/user_config.json
+      CANDIDATE_POOL_FILE: /data/candidate_pool.json
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8000/health', timeout=5).raise_for_status()"]
       interval: 30s
@@ -34,14 +33,16 @@ services:
 
   redis:
     image: redis:6-alpine
-    container_name: mcp-redis
     restart: unless-stopped
     command: redis-server --appendonly yes --appendfsync everysec
     volumes:
       - redis_data:/data
-    ports:
-      - 6479:6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   redis_data:
-  mcp_config:
+  mcp_data:

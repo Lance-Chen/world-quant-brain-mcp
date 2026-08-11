@@ -2,6 +2,13 @@
 
 WorldQuant BRAIN 平台的 MCP（Model Context Protocol）服务端，通过 Streamable HTTP 暴露工具，可在 Claude Code、Codex 等支持 MCP 的客户端中直接调用。
 
+本仓库是 BRAIN MCP 服务端的唯一规范实现。Alpha 研究项目只能通过 MCP 协议消费这里声明的工具，不得复制、导入或直接执行本仓库的 Python 源码；本仓库也不得引用任何 Alpha 项目的 Workflow、Skill、tracking、knowledge 或本机绝对路径。
+
+- 稳定接口清单：[`contracts/mcp-interface-v1.json`](contracts/mcp-interface-v1.json)
+- 接口版本和运行能力：调用 `get_server_capabilities`
+- v1 兼容规则：允许增加可选能力；删除、重命名、增加必填参数或改变返回语义必须升级主版本
+- Alpha 提交：保留 `submit_alpha`，但默认禁用，并要求逐 Alpha 的明确用户许可
+
 - 默认监听：`http://localhost:8876/mcp`（Docker 默认对外映射为 `8876`）
 - 传输协议：Streamable HTTP
 - 依赖服务：Redis（用于缓存与并发锁）
@@ -21,7 +28,7 @@ WorldQuant BRAIN 平台的 MCP（Model Context Protocol）服务端，通过 Str
 
 ## 一、Docker 安装（推荐）
 
-Docker 方式会一并启动 MCP 服务和 Redis，无需在宿主机安装 Python、Playwright 浏览器以及系统依赖。
+Docker 方式会一并启动 MCP 服务和 Redis，无需在宿主机安装 Python、Playwright 浏览器以及系统依赖。镜像包含运行源码，不会挂载或引用其他 Alpha 项目，也不会依赖克隆目录之外的 Python 文件。
 
 ### 1. 前置准备
 
@@ -29,7 +36,7 @@ Docker 方式会一并启动 MCP 服务和 Redis，无需在宿主机安装 Pyth
 - 克隆本仓库：
 
 ```bash
-git clone https://github.com/lavender1203/world-quant-brain-mcp.git 
+git clone https://github.com/Lance-Chen/world-quant-brain-mcp.git
 cd world-quant-brain-mcp
 ```
 
@@ -55,13 +62,16 @@ docker compose up -d --build
 ```
 
 - MCP 服务地址：`http://localhost:8876/mcp`
-- Redis：`localhost:6479`
+- 健康检查：`http://localhost:8876/health`
+- Redis 只在 Compose 内部网络开放，不暴露宿主机端口
+- MCP 宿主端口只绑定 `127.0.0.1`，默认不向局域网或公网暴露
 
 查看日志 / 状态：
 
 ```bash
 docker compose logs -f mcp
 docker compose ps
+docker compose config --quiet
 ```
 
 停止 / 重启：
@@ -72,6 +82,8 @@ docker compose restart mcp
 ```
 
 > Windows 用户在 PowerShell / WSL2 终端中执行相同命令即可。建议使用 WSL2 后端的 Docker Desktop。
+
+Compose 使用命名卷保存 `/data/user_config.json`、候选池和 Redis 数据；更新源码或重建镜像不会删除这些数据。普通 `docker compose down` 保留卷，只有显式执行 `docker compose down --volumes` 才会清除。
 
 ---
 
@@ -96,7 +108,7 @@ sudo apt-get install -y libasound2 || sudo apt-get install -y libasound2t64 || t
 2. 创建虚拟环境并安装依赖：
 
 ```bash
-git clone https://github.com/lavender1203/world-quant-brain-mcp.git 
+git clone https://github.com/Lance-Chen/world-quant-brain-mcp.git
 cd world-quant-brain-mcp
 
 python3 -m venv .venv
@@ -127,7 +139,7 @@ python main.py
 2. 在 PowerShell 中执行：
 
 ```powershell
-git clone https://github.com/lavender1203/world-quant-brain-mcp.git 
+git clone https://github.com/Lance-Chen/world-quant-brain-mcp.git
 cd world-quant-brain-mcp
 
 python -m venv .venv
@@ -161,6 +173,14 @@ docker run -d --name mcp-redis -p 6379:6379 redis:6-alpine
 python main.py
 ```
 
+可在不连接 BRAIN、无需 Redis 的情况下验证本机 HTTP/MCP 部署入口：
+
+```powershell
+python scripts/smoke_server.py
+```
+
+该检查会临时启动服务，验证 `/health`、标准 MCP initialize、60 个工具和 `get_server_capabilities`，随后关闭临时服务。
+
 ---
 
 ## 三、环境变量配置
@@ -180,8 +200,21 @@ python main.py
 | `FORUM_MAX_CONCURRENCY` | | 论坛并发，默认 `1` |
 | `FORUM_RATE_LIMIT_SECONDS` | | 论坛调用间隔，默认 `0` |
 | `REDIS_HOST` / `REDIS_PORT` | | Redis 地址，Docker 模式自动为 `redis:6379` |
+| `BRAIN_ENABLE_SUBMIT_ALPHA` | | 是否允许进入提交入口，默认 `false` |
+| `MCP_PUBLIC_PORT` | | Docker 暴露到宿主机的端口，默认 `8876` |
+| `APT_MIRROR` / `PIP_INDEX_URL` | | 可选构建镜像源；留空时使用标准源 |
 
 完整字段参考 `.env.example`。
+
+### Alpha 提交许可
+
+`submit_alpha` 同时要求：
+
+1. 服务端操作者设置 `BRAIN_ENABLE_SUBMIT_ALPHA=true`；
+2. 用户在当前会话中明确许可提交目标 Alpha；
+3. 工具参数 `user_confirmation` 必须是精确短语 `SUBMIT <alpha_id>`。
+
+缺少任一条件时，服务端在访问平台提交接口之前返回 `blocked=true`。Agent 不得从“继续研究”“完成流程”“准备候选”等宽泛指令推断提交许可，也不得自行生成、复用或扩大确认短语。MCP 客户端应进一步把 `submit_alpha` 配置为每次调用都需要人工审批。
 
 ---
 
@@ -253,6 +286,8 @@ url = "http://localhost:8876/mcp"
 仓库提供 `deploy/nginx/mcp_http.conf` 示例：
 
 ```bash
+sudo apt-get install -y apache2-utils
+sudo htpasswd -c /etc/nginx/.htpasswd-brain-mcp <operator-name>
 sudo cp deploy/nginx/mcp_http.conf /etc/nginx/sites-available/mcp_http
 sudo ln -s /etc/nginx/sites-available/mcp_http /etc/nginx/sites-enabled/
 sudo nginx -t && sudo systemctl reload nginx
@@ -263,18 +298,31 @@ sudo nginx -t && sudo systemctl reload nginx
 - `proxy_http_version 1.1` + `proxy_set_header Connection ""` 保持长连接
 - `proxy_buffering off` 流式响应
 - `proxy_read_timeout 3600` 容忍 BRAIN 长耗时调用
-- 用 certbot / Caddy 在前面接入 TLS
+- `/mcp` 默认要求 HTTP Basic Auth
+- 必须用 certbot / Caddy 接入 TLS，或只通过 VPN/SSH 私有隧道访问；不得把无认证的 MCP 端点暴露到公网
 
 ### systemd 守护
 
 ```bash
-sudo cp deploy/systemd/mcp-http.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now mcp-http.service
+sudo bash deploy/systemd/install.sh
 sudo journalctl -u mcp-http -f
 ```
 
-该 unit 默认通过 `docker compose` 启停，使用仓库内的 `.env` 作为环境文件，按需修改 `WorkingDirectory` / `User`。
+安装脚本根据仓库当前绝对位置生成 unit，不要求把项目放在固定目录。移动仓库后需在新位置重新执行安装脚本。
+
+### 迁移到另一台机器
+
+整个 `world-quant-brain-mcp` 目录可以直接复制或重新克隆。迁移后只需重新创建私有 `.env`，不要复制 `.venv`、缓存或其他项目源码：
+
+```bash
+cp .env.example .env
+# 编辑 .env
+docker compose config --quiet
+docker compose up -d --build
+curl --fail http://localhost:8876/health
+```
+
+仓库的可迁移性测试会检查：Python import 均来自标准库、本仓库或 `requirements.txt` 声明的依赖；Docker 构建不携带 `.env`/`.venv`；Compose 不挂载宿主源码；systemd 不固定克隆路径；源码和文档不引用任何同级研究项目或本机用户目录。
 
 ---
 
@@ -337,7 +385,7 @@ BRAIN 每天只接受约 4 个 Regular Alpha 提交，但一轮研究往往能�
 
 ### 说明
 
-- 池文件存放于 `/app/config/candidate_pool.json`（compose 中的 `mcp_config` 卷，重建镜像不丢失），
+- 池文件存放于 `/data/candidate_pool.json`（compose 中的 `mcp_data` 卷，重建镜像不丢失），
   可用 `CANDIDATE_POOL_FILE` 覆盖。
 - **这些工具不会提交任何 alpha**，只产出计划，提交由人工执行。
 - 测试：`python test_candidate_pool.py`（使用假客户端，不触网）。
