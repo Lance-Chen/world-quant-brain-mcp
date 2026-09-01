@@ -8,7 +8,7 @@ import json
 import time
 import asyncio
 import logging
-from typing import Dict, List, Optional, Any, Union
+from typing import Dict, List, Optional, Any, Union, Literal
 import re
 import base64
 from bs4 import BeautifulSoup
@@ -2689,8 +2689,9 @@ class BrainApiClient:
             self.log(f"Failed to get glossary terms: {str(e)}", "ERROR")
             raise
 
-    async def search_forum_posts(self, email: str, password: str, search_query: str, 
-                                 max_results: int = 50) -> Dict[str, Any]:
+    async def search_forum_posts(self, email: str, password: str, search_query: str,
+                                 max_results: int = 50,
+                                 locale: str = "zh-cn") -> Dict[str, Any]:
         """Search forum posts."""
         try:
             rate_limited = await self._rate_limit_forum_op("search_forum_posts")
@@ -2700,8 +2701,15 @@ class BrainApiClient:
                     'operation': 'search_forum_posts',
                     'search_query': search_query,
                     'max_results': max_results,
+                    'requested_locale': locale,
                 }
-            return await forum_client.search_forum_posts(email, password, search_query, max_results)
+            return await forum_client.search_forum_posts(
+                email,
+                password,
+                search_query,
+                max_results,
+                locale=locale,
+            )
         except Exception as e:
             self.log(f"Failed to search forum posts: {str(e)}", "ERROR")
             raise
@@ -5316,8 +5324,9 @@ async def get_glossary_terms(email: str = "", password: str = "") -> List[Dict[s
         return [{"error": str(e)}]
 
 @mcp.tool()
-async def search_forum_posts(search_query: str, email: str = "", password: str = "", 
-                             max_results: int = 50) -> Dict[str, Any]:
+async def search_forum_posts(search_query: str, email: str = "", password: str = "",
+                             max_results: int = 50,
+                             locale: Literal["en-us", "zh-cn"] = "zh-cn") -> Dict[str, Any]:
     """
     Search forum posts on WorldQuant BRAIN support site.
     
@@ -5328,6 +5337,7 @@ async def search_forum_posts(search_query: str, email: str = "", password: str =
         email: Your BRAIN platform email address (optional if in config)
         password: Your BRAIN platform password (optional if in config)
         max_results: Maximum number of results to return (default: 50)
+        locale: Forum locale to search: en-us for English or zh-cn for Chinese
     
     Returns:
         Search results with analysis
@@ -5340,7 +5350,13 @@ async def search_forum_posts(search_query: str, email: str = "", password: str =
         if not email or not password:
             return {"error": "Authentication credentials not provided or found in config."}
             
-        return await brain_client.search_forum_posts(email, password, search_query, max_results)
+        return await brain_client.search_forum_posts(
+            email,
+            password,
+            search_query,
+            max_results,
+            locale=locale,
+        )
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
@@ -5855,7 +5871,8 @@ async def get_documentation_page(page_id: str) -> Dict[str, Any]:
 
 # --- Advanced Simulation Tools ---
 
-@mcp.tool()
+# Disabled: use submit_multi_simulation/check_multi_simulation/fetch_multi_simulation_result instead.
+# @mcp.tool()
 async def create_multi_simulation(
     alpha_expressions: List[str],
     instrument_type: str = "EQUITY",

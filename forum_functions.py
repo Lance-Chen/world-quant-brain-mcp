@@ -60,6 +60,20 @@ def _extract_locale(post_url_or_id: str, default: str = "zh-cn") -> str:
             return match.group(1)
     return default
 
+
+def _normalize_locale(locale: str) -> str:
+    """Validate and normalize a supported forum locale."""
+    normalized = str(locale or "zh-cn").strip().lower().replace("_", "-")
+    if normalized not in {"en-us", "zh-cn"}:
+        raise ValueError("Forum locale must be 'en-us' or 'zh-cn'.")
+    return normalized
+
+
+def _extract_help_center_locale(url: str) -> Optional[str]:
+    """Extract the locale actually resolved by the Zendesk help center."""
+    match = re.search(r"/hc/([^/?#]+)", str(url or ""), flags=re.IGNORECASE)
+    return match.group(1).lower() if match else None
+
 # 导入浏览器设置模块
 def get_browser_path():
     """获取可用的浏览器路径"""
@@ -298,8 +312,16 @@ class ForumClient:
 
         return await asyncio.to_thread(do_request)
 
-    async def _get_browser_context(self, p: Any, email: str, password: str, timeout_seconds: int = 30):
-        """Authenticate and return a browser context with the session."""
+    async def _get_browser_context(
+        self,
+        p: Any,
+        email: str,
+        password: str,
+        timeout_seconds: int = 30,
+        locale: str = "zh-cn",
+    ):
+        """Authenticate and return a browser context with the BRAIN and Zendesk SSO session."""
+        locale = _normalize_locale(locale)
         # Import brain_client here to avoid circular dependency
         try:
             from main import brain_client
@@ -329,6 +351,25 @@ class ForumClient:
                 log("Successfully authenticated with BRAIN platform.", "SUCCESS")
             except asyncio.TimeoutError:
                 log(f"Authentication timed out after {timeout_seconds}s, continuing with partial session.", "WARNING")
+
+        # The forum is served by Zendesk. A BRAIN session alone is not sufficient:
+        # establish the BRAIN -> Zendesk SSO redirect before copying cookies into
+        # Playwright so the help center starts in an authenticated state.
+        try:
+            await asyncio.wait_for(
+                self._ensure_support_session(
+                    email,
+                    password,
+                    locale=locale,
+                    timeout_seconds=timeout_seconds,
+                ),
+                timeout=timeout_seconds,
+            )
+        except Exception as e:
+            # The subsequent page navigation is authoritative. Keep this fallback
+            # for transient SSO failures, but do not silently treat a sign-in page
+            # as an empty forum search result.
+            log(f"Zendesk SSO preparation failed; continuing to verify in browser: {str(e)}", "WARNING")
 
         # 获取可用的浏览器路径
         browser_path = get_browser_path()
@@ -432,9 +473,13 @@ class ForumClient:
         """Search for posts on the forum using Playwright, with pagination and timeout protection."""
         if async_playwright is None:
             raise ImportError("Playwright not available. Please install it with: pip install playwright")
+
+        locale = _normalize_locale(locale)
         
-        timeout_seconds = 30  # Per-operation timeout
-        overall_timeout = 120  # Overall timeout for entire search
+        browser_context_timeout = 60
+        navigation_timeout = 90
+        result_list_timeout = 30
+        overall_timeout = 180
         browser = None
         
         async def _do_search():
@@ -444,13 +489,19 @@ class ForumClient:
                     try:
                         log(f"Starting forum search for '{search_query}'", "INFO")
                         browser, context = await asyncio.wait_for(
-                            self._get_browser_context(p, email, password, timeout_seconds),
-                            timeout=timeout_seconds + 15
+                            self._get_browser_context(
+                                p,
+                                email,
+                                password,
+                                browser_context_timeout,
+                                locale=locale,
+                            ),
+                            timeout=browser_context_timeout
                         )
 
-                        page = await asyncio.wait_for(context.new_page(), timeout=timeout_seconds)
-                        page.set_default_timeout(timeout_seconds * 1000)
-                        page.set_default_navigation_timeout(timeout_seconds * 1000)
+                        page = await asyncio.wait_for(context.new_page(), timeout=browser_context_timeout)
+                        page.set_default_timeout(result_list_timeout * 1000)
+                        page.set_default_navigation_timeout(navigation_timeout * 1000)
                         
                         search_results = []
                         page_num = 1
@@ -463,15 +514,57 @@ class ForumClient:
                             try:
                                 response = await asyncio.wait_for(
                                     page.goto(search_url, wait_until="domcontentloaded"),
-                                    timeout=timeout_seconds
+                                    timeout=navigation_timeout
                                 )
                                 if response and response.status == 404:
                                     log(f"Page {page_num} not found. End of results.", "INFO")
                                     break
-                                
+                                if response and response.status == 403:
+                                    message = "Forum access forbidden (HTTP 403) after Zendesk SSO."
+                                    log(message, "WARNING")
+                                    return {
+                                        "success": False,
+                                        "results": [],
+                                        "total_found": 0,
+                                        "requested_locale": locale,
+                                        "resolved_locale": _extract_help_center_locale(page.url),
+                                        "error": message,
+                                    }
+
+                                current_url = page.url.lower()
+                                resolved_locale = _extract_help_center_locale(current_url)
+                                if resolved_locale and resolved_locale != locale:
+                                    message = (
+                                        "Forum locale mismatch: "
+                                        f"requested {locale}, resolved {resolved_locale}."
+                                    )
+                                    log(f"{message} url={page.url}", "WARNING")
+                                    return {
+                                        "success": False,
+                                        "results": [],
+                                        "total_found": 0,
+                                        "requested_locale": locale,
+                                        "resolved_locale": resolved_locale,
+                                        "error": message,
+                                    }
+                                if "sign-in" in current_url or "/signin" in current_url or "/login" in current_url:
+                                    message = "Forum authentication required: search was redirected to a sign-in page."
+                                    log(f"{message} url={page.url}", "WARNING")
+                                    return {
+                                        "success": False,
+                                        "results": [],
+                                        "total_found": 0,
+                                        "requested_locale": locale,
+                                        "resolved_locale": resolved_locale,
+                                        "error": message,
+                                    }
+
                                 await asyncio.wait_for(
-                                    page.wait_for_selector('ul.search-results-list', timeout=self.selector_timeout_ms),
-                                    timeout=min(timeout_seconds, 15)
+                                    page.wait_for_selector(
+                                        'ul.search-results-list',
+                                        timeout=min(self.selector_timeout_ms, result_list_timeout * 1000),
+                                    ),
+                                    timeout=result_list_timeout,
                                 )
                             except asyncio.TimeoutError:
                                 log(f"Page {page_num} navigation timed out, stopping.", "WARNING")
@@ -563,7 +656,9 @@ class ForumClient:
                         return {
                             "success": True,
                             "results": search_results,
-                            "total_found": len(search_results)
+                            "total_found": len(search_results),
+                            "requested_locale": locale,
+                            "resolved_locale": _extract_help_center_locale(page.url) or locale,
                         }
 
                     except Exception as e:
@@ -572,6 +667,8 @@ class ForumClient:
                             "success": False,
                             "results": [],
                             "total_found": 0,
+                            "requested_locale": locale,
+                            "resolved_locale": None,
                             "error": str(e)
                         }
                     finally:
@@ -589,6 +686,8 @@ class ForumClient:
                 "success": False,
                 "results": [],
                 "total_found": 0,
+                "requested_locale": locale,
+                "resolved_locale": None,
                 "error": f"Forum search timed out after {overall_timeout}s"
             }
 
