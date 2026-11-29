@@ -611,27 +611,43 @@ class ForumClient:
                         page = await asyncio.wait_for(context.new_page(), timeout=browser_context_timeout)
                         page.set_default_timeout(result_list_timeout * 1000)
                         page.set_default_navigation_timeout(navigation_timeout * 1000)
-                        
+                        if hasattr(page, "route"):
+                            try:
+                                await page.route("**/*.{png,jpg,jpeg,gif,svg,woff,woff2,mp4}", lambda r: r.abort())
+                            except Exception:
+                                pass
+
                         search_results = []
                         page_num = 1
                         max_pages = 5  # Limit pages to prevent infinite loops
-                        
+                        use_json_api_warmup = hasattr(context, "request")
+
                         while len(search_results) < max_results and page_num <= max_pages:
-                            search_url = (
-                                f"{self.base_url}/hc/{locale}/search?page={page_num}"
-                                f"&query={quote_plus(search_query)}#results"
-                            )
+                            if page_num == 1 and use_json_api_warmup:
+                                search_url = f"{self.base_url}/hc/{locale}"
+                            else:
+                                search_url = (
+                                    f"{self.base_url}/hc/{locale}/search?page={page_num}"
+                                    f"&query={quote_plus(search_query)}#results"
+                                )
                             log(f"Navigating to search page {page_num}: {search_url}", "INFO")
-                            
+
                             try:
                                 response = await asyncio.wait_for(
                                     page.goto(search_url, wait_until="domcontentloaded"),
                                     timeout=navigation_timeout
                                 )
+                                if page_num == 1 and use_json_api_warmup:
+                                    for _ in range(10):
+                                        cur = (page.url or "").lower()
+                                        if "support.worldquantbrain.com/hc/" in cur and "restricted" not in cur and "sign-in" not in cur:
+                                            break
+                                        await asyncio.sleep(1)
+
                                 if response and response.status == 404:
                                     log(f"Page {page_num} not found. End of results.", "INFO")
                                     break
-                                if response and response.status == 403:
+                                if response and response.status == 403 and "restricted" not in (page.url or "").lower():
                                     message = "Forum access forbidden (HTTP 403) after Zendesk SSO."
                                     log(message, "WARNING")
                                     return {
@@ -659,7 +675,7 @@ class ForumClient:
                                         "resolved_locale": resolved_locale,
                                         "error": message,
                                     }
-                                if "sign-in" in current_url or "/signin" in current_url or "/login" in current_url:
+                                if "sign-in" in current_url or "/signin" in current_url or "/login" in current_url or "/restricted" in current_url:
                                     message = "Forum authentication required: search was redirected to a sign-in page."
                                     log(f"{message} url={page.url}", "WARNING")
                                     return {
@@ -670,6 +686,54 @@ class ForumClient:
                                         "resolved_locale": resolved_locale,
                                         "error": message,
                                     }
+
+                                if page_num == 1 and use_json_api_warmup:
+                                    per_page = min(max_results, 100)
+                                    api_urls = [
+                                        f"{self.base_url}/api/v2/help_center/community_posts/search.json?query={quote_plus(search_query)}&locale={locale}&per_page={per_page}",
+                                        f"{self.base_url}/api/v2/help_center/articles/search.json?query={quote_plus(search_query)}&locale={locale}&per_page={per_page}",
+                                    ]
+                                    api_ok = False
+                                    for api_url in api_urls:
+                                        if len(search_results) >= max_results:
+                                            break
+                                        try:
+                                            api_res = await context.request.get(api_url)
+                                            if api_res.status == 200:
+                                                api_ok = True
+                                                payload = await api_res.json()
+                                                for item in payload.get("results") or []:
+                                                    title = item.get("title") or item.get("name") or ""
+                                                    link = item.get("html_url") or ""
+                                                    raw_body = item.get("details") or item.get("body") or item.get("snippet") or ""
+                                                    snippet = _html_to_text(raw_body)[:400]
+                                                    search_results.append({
+                                                        "id": item.get("id"),
+                                                        "title": title,
+                                                        "link": link,
+                                                        "snippet": snippet,
+                                                        "votes": item.get("vote_sum", 0),
+                                                        "comments": item.get("comment_count", 0),
+                                                        "author": str(item.get("author_id", "Unknown")),
+                                                        "date": item.get("created_at", "Unknown"),
+                                                        "breadcrumbs": [],
+                                                    })
+                                                    if len(search_results) >= max_results:
+                                                        break
+                                        except Exception as api_err:
+                                            log(f"Zendesk JSON API fallback triggered ({api_err})", "DEBUG")
+                                    if api_ok and search_results:
+                                        log(f"Found {len(search_results)} results via Zendesk JSON API for '{search_query}'", "SUCCESS")
+                                        return {
+                                            "success": True,
+                                            "results": search_results,
+                                            "total_found": len(search_results),
+                                            "requested_locale": locale,
+                                            "resolved_locale": resolved_locale or locale,
+                                        }
+                                    # Fallback to HTML search page if JSON API returned empty or failed
+                                    use_json_api_warmup = False
+                                    continue
 
                                 await asyncio.wait_for(
                                     page.wait_for_selector(
