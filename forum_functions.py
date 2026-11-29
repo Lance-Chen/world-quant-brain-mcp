@@ -5,11 +5,13 @@ Comprehensive forum functionality including glossary, search, and post viewing u
 """
 
 import asyncio
+import base64
 import re
 import sys
 import time
 from datetime import datetime
 from typing import Dict, Any, List, Optional
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 def log(message: str, level: str = "INFO"):
     """Log message with timestamp."""
@@ -73,6 +75,113 @@ def _extract_help_center_locale(url: str) -> Optional[str]:
     """Extract the locale actually resolved by the Zendesk help center."""
     match = re.search(r"/hc/([^/?#]+)", str(url or ""), flags=re.IGNORECASE)
     return match.group(1).lower() if match else None
+
+
+def _search_result_post_url(href: str, base_url: str, locale: str) -> str:
+    """Resolve Zendesk's tracked search-click link to its community post URL."""
+    if not href:
+        return ""
+    absolute_url = urljoin(base_url, href)
+    parsed = urlparse(absolute_url)
+    direct_match = re.search(r"/community/posts/(\d+)", parsed.path)
+    if direct_match:
+        return absolute_url
+
+    encoded_data = parse_qs(parsed.query).get("data", [""])[0]
+    encoded_payload = unquote(encoded_data.split("--", 1)[0])
+    try:
+        decoded_payload = base64.b64decode(
+            encoded_payload + "=" * (-len(encoded_payload) % 4)
+        )
+    except (ValueError, TypeError):
+        return absolute_url
+
+    post_match = re.search(rb"/community/posts/(\d+)", decoded_payload)
+    if not post_match:
+        return absolute_url
+    return f"{base_url.rstrip('/')}/hc/{locale}/community/posts/{post_match.group(1).decode()}"
+
+
+def _parse_forum_search_page(content: str, base_url: str, locale: str) -> List[Dict[str, Any]]:
+    """Parse current and legacy Zendesk community search result markup."""
+    soup = BeautifulSoup(content, "html.parser")
+    result_items = soup.select(
+        "li.wq-sr-item--community_post, li.search-result-list-item"
+    )
+    parsed_results: List[Dict[str, Any]] = []
+
+    for item in result_items:
+        title_element = item.select_one(
+            "h2.search-result-title a, h3.search-result-title a, .wq-sr-title a"
+        )
+        if not title_element:
+            continue
+
+        title = title_element.get_text(" ", strip=True)
+        link = _search_result_post_url(title_element.get("href", ""), base_url, locale)
+        snippet_element = item.select_one(
+            ".search-results-description, .search-result-description, .wq-sr-snippet"
+        )
+
+        votes = 0
+        comments = 0
+        for stat in item.select(".wq-sr-stat"):
+            label = stat.get("title", "").lower()
+            match = re.search(r"\d+", stat.get("title", "") or stat.get_text(" ", strip=True))
+            if not match:
+                continue
+            if "vote" in label:
+                votes = int(match.group())
+            elif "comment" in label:
+                comments = int(match.group())
+
+        if not votes:
+            vote_text = item.select_one(
+                ".search-result-votes span[aria-hidden='true']"
+            )
+            vote_match = re.search(r"\d+", vote_text.get_text(strip=True)) if vote_text else None
+            votes = int(vote_match.group()) if vote_match else 0
+        if not comments:
+            comment_text = item.select_one(
+                ".search-result-meta-count span[aria-hidden='true']"
+            )
+            comment_match = re.search(r"\d+", comment_text.get_text(strip=True)) if comment_text else None
+            comments = int(comment_match.group()) if comment_match else 0
+
+        author_element = item.select_one(".wq-sr-author")
+        meta_group = item.select_one("ul.meta-group")
+        if author_element:
+            author = author_element.get_text(strip=True)
+        elif meta_group:
+            meta_data = meta_group.select("li.meta-data")
+            author = meta_data[0].get_text(strip=True) if meta_data else "Unknown"
+        else:
+            author = "Unknown"
+
+        time_element = item.select_one(".wq-sr-date time, ul.meta-group time, time")
+        post_date = (
+            time_element.get("datetime", time_element.get_text(strip=True))
+            if time_element
+            else "Unknown"
+        )
+        breadcrumbs = [
+            node.get_text(strip=True)
+            for node in item.select(".wq-sr-path .wq-sr-step, ol.search-result-breadcrumbs li")
+        ]
+
+        parsed_results.append(
+            {
+                "title": title,
+                "link": link,
+                "snippet": snippet_element.get_text(" ", strip=True) if snippet_element else "",
+                "votes": votes,
+                "comments": comments,
+                "author": author,
+                "date": post_date,
+                "breadcrumbs": breadcrumbs,
+            }
+        )
+    return parsed_results
 
 # 导入浏览器设置模块
 def get_browser_path():
@@ -508,7 +617,10 @@ class ForumClient:
                         max_pages = 5  # Limit pages to prevent infinite loops
                         
                         while len(search_results) < max_results and page_num <= max_pages:
-                            search_url = f"{self.base_url}/hc/{locale}/search?page={page_num}&query={search_query}#results"
+                            search_url = (
+                                f"{self.base_url}/hc/{locale}/search?page={page_num}"
+                                f"&query={quote_plus(search_query)}#results"
+                            )
                             log(f"Navigating to search page {page_num}: {search_url}", "INFO")
                             
                             try:
@@ -581,70 +693,14 @@ class ForumClient:
                             
                             soup = BeautifulSoup(content, 'html.parser')
                             
-                            results_on_page = soup.select('li.search-result-list-item')
+                            results_on_page = _parse_forum_search_page(
+                                content, self.base_url, locale
+                            )
                             if not results_on_page:
                                 log("No more search results found.", "INFO")
                                 break
 
-                            for result in results_on_page:
-                                try:
-                                    title_element = result.select_one('h2.search-result-title a')
-                                    snippet_element = result.select_one('.search-results-description')
-                                    
-                                    if title_element:
-                                        title = title_element.get_text(strip=True)
-                                        link = title_element.get('href')
-
-                                        votes_element = result.select_one('.search-result-votes span[aria-hidden="true"]')
-                                        votes_text = votes_element.get_text(strip=True) if votes_element else '0'
-                                        votes_match = re.search(r'\d+', votes_text)
-                                        votes = int(votes_match.group()) if votes_match else 0
-
-                                        comments_element = result.select_one('.search-result-meta-count span[aria-hidden="true"]')
-                                        comments_text = comments_element.get_text(strip=True) if comments_element else '0'
-                                        comments_match = re.search(r'\d+', comments_text)
-                                        comments = int(comments_match.group()) if comments_match else 0
-
-                                        breadcrumbs_elements = result.select('ol.search-result-breadcrumbs li')
-                                        breadcrumbs = [bc.get_text(strip=True) for bc in breadcrumbs_elements]
-                                        
-                                        meta_group = result.select_one('ul.meta-group')
-                                        author = 'Unknown'
-                                        post_date = 'Unknown'
-                                        if meta_group:
-                                            meta_data_elements = meta_group.select('li.meta-data')
-                                            if len(meta_data_elements) > 0:
-                                                author = meta_data_elements[0].get_text(strip=True)
-                                            if len(meta_data_elements) > 1:
-                                                time_element = meta_data_elements[1].select_one('time')
-                                                if time_element:
-                                                    post_date = time_element.get('datetime', time_element.get_text(strip=True))
-
-                                        snippet = snippet_element.get_text(strip=True) if snippet_element else ''
-                                        
-                                        full_link = ''
-                                        if link and isinstance(link, str):
-                                            if link.startswith('http'):
-                                                full_link = link
-                                            else:
-                                                full_link = f"{self.base_url}{link}"
-                                        
-                                        search_results.append({
-                                            'title': title,
-                                            'link': full_link,
-                                            'snippet': snippet,
-                                            'votes': votes,
-                                            'comments': comments,
-                                            'author': author,
-                                            'date': post_date,
-                                            'breadcrumbs': breadcrumbs
-                                        })
-                                    
-                                    if len(search_results) >= max_results:
-                                        break
-                                except Exception as e:
-                                    log(f"Error parsing search result: {str(e)}", "DEBUG")
-                                    continue
+                            search_results.extend(results_on_page[: max_results - len(search_results)])
                             
                             if len(search_results) >= max_results:
                                 break

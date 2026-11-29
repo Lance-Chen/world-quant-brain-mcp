@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import inspect
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -67,6 +68,45 @@ class _SearchContext:
 
 
 class ForumSsoGuardTests(unittest.IsolatedAsyncioTestCase):
+    def test_parses_current_wq_search_markup_and_resolves_post_link(self):
+        tracked_target = base64.b64encode(
+            b"https://support.worldquantbrain.com/hc/en-us/community/posts/1234567890-agent-workflow"
+        ).decode("ascii")
+        content = f"""
+        <ul class="search-results-list wq-sr-list">
+          <li class="wq-sr-item wq-sr-item--community_post">
+            <div class="wq-sr-body">
+              <h3 class="search-result-title wq-sr-title">
+                <a href="/hc/en-us/search/click?data={tracked_target}--signature">Agent workflow</a>
+              </h3>
+              <p class="wq-sr-meta">
+                <span class="wq-sr-author">Researcher</span>
+                <span class="wq-sr-date"><time datetime="2026-11-01T00:00:00Z">1 day ago</time></span>
+                <span class="wq-sr-stat" title="7 votes">7</span>
+                <span class="wq-sr-stat" title="4 comments">4</span>
+              </p>
+              <p class="search-result-description wq-sr-snippet">A forum workflow post.</p>
+              <span class="wq-sr-path"><span class="wq-sr-step">Community</span></span>
+            </div>
+          </li>
+        </ul>
+        """
+
+        results = forum_functions._parse_forum_search_page(
+            content, "https://support.worldquantbrain.com", "en-us"
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Agent workflow")
+        self.assertEqual(
+            results[0]["link"],
+            "https://support.worldquantbrain.com/hc/en-us/community/posts/1234567890",
+        )
+        self.assertEqual(results[0]["snippet"], "A forum workflow post.")
+        self.assertEqual(results[0]["votes"], 7)
+        self.assertEqual(results[0]["comments"], 4)
+        self.assertEqual(results[0]["author"], "Researcher")
+
     async def test_sign_in_redirect_is_an_authentication_failure_not_an_empty_result(self):
         client = forum_functions.ForumClient()
         client._get_browser_context = AsyncMock(return_value=(_FakeBrowser(), _FakeContext()))

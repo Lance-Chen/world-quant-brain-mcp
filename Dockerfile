@@ -35,6 +35,11 @@ RUN if [ -n "${PIP_INDEX_URL}" ]; then \
 
 COPY . /app
 
+# Playwright's bundled Node driver requires libatomic.so.1 on slim Debian.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && rm -rf /var/lib/apt/lists/*
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
