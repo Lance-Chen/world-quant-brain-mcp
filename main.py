@@ -1249,6 +1249,7 @@ class BrainApiClient:
                     'region': region,
                     'delay': delay,
                     'universe': universe,
+                    'theme': theme,
                     'limit': limit,
                     'offset': offset
                 }
@@ -2834,7 +2835,7 @@ class BrainApiClient:
         except (TypeError, ValueError):
             return default
         # Clamp: the header is authoritative but must not stall or busy-spin.
-        return max(0.5, min(value, default))
+        return max(30.0, min(value, max(30.0, default)))
 
     @staticmethod
     def _ensure_correlation_extrema(corr_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -2917,8 +2918,7 @@ class BrainApiClient:
             
             attempt += 1
             try:
-                if attempt % 5 == 1:
-                    self.log(f"[PC等待] 正在等待 Alpha {alpha_id} 的 PC 数据 (第 {attempt} 次查询, 已等待 {int(elapsed)}s)", "INFO")
+                self.log(f"[PC等待] 正在等待 Alpha {alpha_id} 的 PC 数据 (第 {attempt} 次查询, 已等待 {int(elapsed)}s)", "INFO")
                 
                 response = await self._request('GET', f"{self.base_url}/alphas/{alpha_id}/correlations/prod")
                 response.raise_for_status()
@@ -4803,6 +4803,7 @@ async def get_datafields(
     dataset_id: Optional[str],
     universe: str,
     delay: int = 1,
+    theme: str = "false",
     data_type: str = "",
     search: Optional[str] = None,
     filter_sharpe: bool = True,
@@ -4817,6 +4818,7 @@ async def get_datafields(
         region: Market region (e.g., "USA"、"GLB"、"IND"、"ASI"、"CHN")
         delay: Data delay (0 or 1)
         universe: Universe of stocks (e.g., USA和GLB默认"TOP3000"、IND默认"TOP500"、ASI默认"MINVOL1M"、CHN默认"TOP2000U")
+        theme: Theme filter ("true" or "false", default: "false")
         dataset_id: Specific dataset ID to filter by
         data_type: Type of data (e.g., "MATRIX",'VECTOR','GROUP')
         search: Search term to filter fields
@@ -4826,7 +4828,6 @@ async def get_datafields(
         Available data fields
     """
     instrument_type = "EQUITY"
-    theme = "false"
     try:
         return _slim_datafields(await brain_client.get_datafields(instrument_type, region, delay, universe, theme, dataset_id, data_type, search, filter_sharpe))
     except Exception as e:
