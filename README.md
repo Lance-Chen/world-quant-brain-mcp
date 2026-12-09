@@ -179,7 +179,7 @@ python main.py
 python scripts/smoke_server.py
 ```
 
-该检查会临时启动服务，验证 `/health`、标准 MCP initialize、60 个工具和 `get_server_capabilities`，随后关闭临时服务。
+该检查会临时启动服务，验证 `/health`、标准 MCP initialize、与 contracts/mcp-interface-v1.json 一致的 MCP 工具数量和 `get_server_capabilities`，随后关闭临时服务。
 
 ---
 
