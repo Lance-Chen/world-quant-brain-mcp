@@ -19,6 +19,12 @@ from mcp.client.streamable_http import streamablehttp_client
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTRACT = ROOT / "contracts" / "mcp-interface-v1.json"
+
+
+def expected_tool_count() -> int:
+    contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+    return len(contract["tools"])
 
 
 def wait_for_health(url: str, timeout: float) -> dict:
@@ -67,8 +73,9 @@ def verify(base_url: str, mcp_url: str, timeout: float) -> dict:
     )
     if health.get("status") != "healthy":
         raise RuntimeError(f"unexpected health response: {health}")
-    if tool_count != 60:
-        raise RuntimeError(f"expected 60 MCP tools, got {tool_count}")
+    expected_tools = expected_tool_count()
+    if tool_count != expected_tools:
+        raise RuntimeError(f"expected {expected_tools} MCP tools, got {tool_count}")
     if capability_error:
         raise RuntimeError("get_server_capabilities returned an MCP error")
     if not submit_was_blocked:
